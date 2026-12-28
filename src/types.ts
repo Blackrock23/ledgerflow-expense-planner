@@ -63,3 +63,15 @@ export interface InsightItem {
   title: string;
   detail: string;
 }
+
+export interface AccountProfile {
+  id: string;
+  name: string;
+  color: string;
+  currency: CurrencyCode;
+  pin?: string;
+  createdAt: string;
+  transactions: Transaction[];
+  goals: SavingsGoal[];
+}
+

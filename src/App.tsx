@@ -1,15 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AccountManager } from './components/AccountManager';
 import { CategoryDonut, CumulativeSpendChart } from './components/Charts';
 import { SavingsPlanner } from './components/SavingsPlanner';
 import {
+  ACCOUNT_COLORS,
   CATEGORIES,
   CURRENCIES,
   EXPENSE_CATEGORIES,
   INCOME_CATEGORIES,
+  createAccountProfile,
   createDefaultGoals,
   createSampleTransactions,
 } from './data/categories';
 import type {
+  AccountProfile,
   AnalysisWindow,
   CategoryId,
   CurrencyCode,
@@ -28,44 +32,83 @@ import {
 } from './utils/analytics';
 
 const STORAGE_KEYS = {
-  tx: 'ledgerflow_transactions_v1',
-  goals: 'ledgerflow_goals_v1',
-  currency: 'ledgerflow_currency_v1',
+  accounts: 'ledgerflow_accounts_v2',
+  activeAccount: 'ledgerflow_active_account_v2',
+  // Legacy v1 keys (migrated automatically on first load)
+  legacyTx: 'ledgerflow_transactions_v1',
+  legacyGoals: 'ledgerflow_goals_v1',
+  legacyCurrency: 'ledgerflow_currency_v1',
 };
+
+function loadInitialAccounts(): AccountProfile[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.accounts);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+
+  // Migrate legacy single-user v1 data into default "Personal" account
+  let legacyTx: Transaction[] | undefined;
+  let legacyGoals: SavingsGoal[] | undefined;
+  let legacyCurrency: CurrencyCode = 'INR';
+
+  try {
+    const rawTx = localStorage.getItem(STORAGE_KEYS.legacyTx);
+    if (rawTx) {
+      const parsed = JSON.parse(rawTx);
+      if (Array.isArray(parsed) && parsed.length > 0) legacyTx = parsed;
+    }
+    const rawGoals = localStorage.getItem(STORAGE_KEYS.legacyGoals);
+    if (rawGoals) {
+      const parsed = JSON.parse(rawGoals);
+      if (Array.isArray(parsed) && parsed.length > 0) legacyGoals = parsed;
+    }
+    const rawCur = localStorage.getItem(STORAGE_KEYS.legacyCurrency) as CurrencyCode | null;
+    if (rawCur && rawCur in CURRENCIES) legacyCurrency = rawCur;
+  } catch {
+    // fallback to sample
+  }
+
+  return [
+    createAccountProfile({
+      id: 'acct-personal',
+      name: 'Personal',
+      color: ACCOUNT_COLORS[0],
+      currency: legacyCurrency,
+      transactions: legacyTx ?? createSampleTransactions(),
+      goals: legacyGoals ?? createDefaultGoals(),
+    }),
+  ];
+}
 
 type ActiveTab = 'overview' | 'planner' | 'ledger';
 
 export function App() {
-  const [transactions, setTransactions] = useState<Transaction[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEYS.tx);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // fallback to sample
-    }
-    return createSampleTransactions();
+  const [accounts, setAccounts] = useState<AccountProfile[]>(loadInitialAccounts);
+  const [activeAccountId, setActiveAccountId] = useState<string>(() => {
+    const saved = localStorage.getItem(STORAGE_KEYS.activeAccount);
+    return saved || accounts[0]?.id || 'acct-personal';
   });
+  const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
 
-  const [goals, setGoals] = useState<SavingsGoal[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEYS.goals);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-      }
-    } catch {
-      // fallback
-    }
-    return createDefaultGoals();
-  });
+  const activeAccount = useMemo(
+    () => accounts.find((a) => a.id === activeAccountId) ?? accounts[0],
+    [accounts, activeAccountId]
+  );
 
-  const [currency, setCurrency] = useState<CurrencyCode>(() => {
-    const saved = localStorage.getItem(STORAGE_KEYS.currency) as CurrencyCode | null;
-    return saved && saved in CURRENCIES ? saved : 'INR';
-  });
+  const transactions = activeAccount.transactions;
+  const goals = activeAccount.goals;
+  const currency = activeAccount.currency;
+
+  const updateActiveAccount = (updater: (acct: AccountProfile) => AccountProfile) => {
+    setAccounts((prev) =>
+      prev.map((acct) => (acct.id === activeAccount.id ? updater(acct) : acct))
+    );
+  };
 
   const [windowMode, setWindowMode] = useState<AnalysisWindow>('2m');
   const [activeTab, setActiveTab] = useState<ActiveTab>('overview');
@@ -85,16 +128,12 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.tx, JSON.stringify(transactions));
-  }, [transactions]);
+    localStorage.setItem(STORAGE_KEYS.accounts, JSON.stringify(accounts));
+  }, [accounts]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.goals, JSON.stringify(goals));
-  }, [goals]);
-
-  useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.currency, currency);
-  }, [currency]);
+    localStorage.setItem(STORAGE_KEYS.activeAccount, activeAccount.id);
+  }, [activeAccount.id]);
 
   useEffect(() => {
     if (!toast) return;
@@ -106,6 +145,87 @@ export function App() {
     () => computeAnalytics(transactions, windowMode),
     [transactions, windowMode]
   );
+
+  const handleSwitchAccount = (id: string) => {
+    const target = accounts.find((a) => a.id === id);
+    if (!target) return;
+    setActiveAccountId(id);
+    setSearchQuery('');
+    setFilterCat('all');
+    setToast(`Switched to "${target.name}"`);
+  };
+
+  const handleCreateAccount = (params: {
+    name: string;
+    color: string;
+    currency: CurrencyCode;
+    pin?: string;
+    withSampleData: boolean;
+  }) => {
+    const created = createAccountProfile(params);
+    setAccounts((prev) => [...prev, created]);
+    setActiveAccountId(created.id);
+    setSearchQuery('');
+    setFilterCat('all');
+    setActiveTab('overview');
+    setToast(`Created account "${created.name}"`);
+  };
+
+  const handleUpdateAccount = (
+    id: string,
+    patch: Partial<Pick<AccountProfile, 'name' | 'color' | 'currency' | 'pin'>>
+  ) => {
+    setAccounts((prev) => prev.map((a) => (a.id === id ? { ...a, ...patch } : a)));
+    setToast('Account updated');
+  };
+
+  const handleDeleteAccount = (id: string) => {
+    if (accounts.length <= 1) return;
+    const target = accounts.find((a) => a.id === id);
+    const remaining = accounts.filter((a) => a.id !== id);
+    setAccounts(remaining);
+    if (activeAccountId === id) {
+      setActiveAccountId(remaining[0].id);
+    }
+    setToast(`Deleted account "${target?.name ?? ''}"`);
+  };
+
+  const handleExportBackup = (account: AccountProfile) => {
+    const slug = account.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'account';
+    const blob = new Blob([JSON.stringify(account, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ledgerflow-${slug}-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setToast(`Exported backup for "${account.name}"`);
+  };
+
+  const handleImportBackup = (jsonText: string) => {
+    try {
+      const parsed = JSON.parse(jsonText) as Partial<AccountProfile>;
+      if (!parsed || typeof parsed.name !== 'string' || !Array.isArray(parsed.transactions)) {
+        setToast('Invalid account backup JSON');
+        return;
+      }
+      const imported = createAccountProfile({
+        name: parsed.name,
+        color: parsed.color && ACCOUNT_COLORS.includes(parsed.color)
+          ? parsed.color
+          : ACCOUNT_COLORS[accounts.length % ACCOUNT_COLORS.length],
+        currency: parsed.currency && parsed.currency in CURRENCIES ? parsed.currency : 'INR',
+        pin: typeof parsed.pin === 'string' ? parsed.pin : undefined,
+        transactions: parsed.transactions,
+        goals: Array.isArray(parsed.goals) ? parsed.goals : [],
+      });
+      setAccounts((prev) => [...prev, imported]);
+      setActiveAccountId(imported.id);
+      setToast(`Imported account "${imported.name}"`);
+    } catch {
+      setToast('Could not read JSON backup file');
+    }
+  };
 
   const handleTypeChange = (nextType: TransactionType) => {
     setTxType(nextType);
@@ -127,7 +247,10 @@ export function App() {
       method,
     };
 
-    setTransactions((prev) => [newTx, ...prev]);
+    updateActiveAccount((acct) => ({
+      ...acct,
+      transactions: [newTx, ...acct.transactions],
+    }));
     setAmount('');
     setNote('');
     setDateStr(nowLocalInputValue());
@@ -135,7 +258,10 @@ export function App() {
   };
 
   const handleDeleteTx = (id: string) => {
-    setTransactions((prev) => prev.filter((t) => t.id !== id));
+    updateActiveAccount((acct) => ({
+      ...acct,
+      transactions: acct.transactions.filter((t) => t.id !== id),
+    }));
     setToast('Transaction removed');
   };
 
@@ -145,31 +271,39 @@ export function App() {
       id: `goal-${Date.now()}`,
       createdAt: nowLocalInputValue(),
     };
-    setGoals((prev) => [created, ...prev]);
+    updateActiveAccount((acct) => ({
+      ...acct,
+      goals: [created, ...acct.goals],
+    }));
     setToast(`Created goal "${created.name}"`);
   };
 
   const handleAllocateToGoal = (goalId: string, addAmt: number) => {
-    setGoals((prev) =>
-      prev.map((g) => (g.id === goalId ? { ...g, savedAmount: g.savedAmount + addAmt } : g))
-    );
+    updateActiveAccount((acct) => ({
+      ...acct,
+      goals: acct.goals.map((g) => (g.id === goalId ? { ...g, savedAmount: g.savedAmount + addAmt } : g)),
+    }));
     setToast(`Added ${formatMoney(addAmt, currency)} to goal`);
   };
 
   const handleDeleteGoal = (goalId: string) => {
-    setGoals((prev) => prev.filter((g) => g.id !== goalId));
+    updateActiveAccount((acct) => ({
+      ...acct,
+      goals: acct.goals.filter((g) => g.id !== goalId),
+    }));
   };
 
   const handleExportCsv = () => {
     const csv = exportTransactionsCsv(transactions);
+    const slug = activeAccount.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'account';
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ledgerflow-expenses-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `ledgerflow-${slug}-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
     URL.revokeObjectURL(url);
-    setToast('Exported transactions CSV');
+    setToast(`Exported CSV for "${activeAccount.name}"`);
   };
 
   const handleImportCsv = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -180,8 +314,11 @@ export function App() {
       const text = String(reader.result || '');
       const imported = parseTransactionsCsv(text);
       if (imported.length > 0) {
-        setTransactions((prev) => [...imported, ...prev]);
-        setToast(`Imported ${imported.length} transactions`);
+        updateActiveAccount((acct) => ({
+          ...acct,
+          transactions: [...imported, ...acct.transactions],
+        }));
+        setToast(`Imported ${imported.length} transactions into "${activeAccount.name}"`);
       } else {
         setToast('No valid rows found in CSV');
       }
@@ -191,14 +328,20 @@ export function App() {
   };
 
   const handleResetDemo = () => {
-    setTransactions(createSampleTransactions());
-    setGoals(createDefaultGoals());
-    setToast('Loaded 2-month sample dataset');
+    updateActiveAccount((acct) => ({
+      ...acct,
+      transactions: createSampleTransactions(),
+      goals: createDefaultGoals(),
+    }));
+    setToast(`Loaded 2-month sample dataset for "${activeAccount.name}"`);
   };
 
   const handleClearAll = () => {
-    setTransactions([]);
-    setToast('Cleared all transactions');
+    updateActiveAccount((acct) => ({
+      ...acct,
+      transactions: [],
+    }));
+    setToast(`Cleared transactions in "${activeAccount.name}"`);
   };
 
   const filteredTransactions = useMemo(() => {
@@ -232,11 +375,27 @@ export function App() {
             </div>
             <div>
               <h1 className="brand-title">LedgerFlow</h1>
-              <p className="brand-sub">Live Expense Tracker &amp; Savings Planner</p>
+              <p className="brand-sub">Multi-Account Expense Tracker &amp; Savings Planner</p>
             </div>
           </div>
 
           <div className="topbar-controls">
+            <button
+              type="button"
+              className="account-switcher-btn"
+              onClick={() => setIsAccountModalOpen(true)}
+              aria-label="Switch or manage accounts"
+            >
+              <span
+                className="account-switcher-avatar"
+                style={{ backgroundColor: activeAccount.color }}
+              >
+                {activeAccount.name.charAt(0).toUpperCase()}
+              </span>
+              <span className="account-switcher-name">{activeAccount.name}</span>
+              <span className="account-switcher-caret" aria-hidden="true">▾</span>
+            </button>
+
             <div className="segmented" role="group" aria-label="Analysis window">
               <button
                 type="button"
@@ -257,7 +416,12 @@ export function App() {
             <select
               className="currency-select"
               value={currency}
-              onChange={(e) => setCurrency(e.target.value as CurrencyCode)}
+              onChange={(e) =>
+                updateActiveAccount((acct) => ({
+                  ...acct,
+                  currency: e.target.value as CurrencyCode,
+                }))
+              }
               aria-label="Select currency"
             >
               {Object.entries(CURRENCIES).map(([code, meta]) => (
@@ -624,6 +788,7 @@ export function App() {
 
         {activeTab === 'planner' && (
           <SavingsPlanner
+            key={activeAccount.id}
             analytics={analytics}
             currency={currency}
             goals={goals}
@@ -637,13 +802,13 @@ export function App() {
           <section className="card">
             <div className="card-header">
               <div>
-                <h2 className="card-title">Live Transaction Ledger</h2>
+                <h2 className="card-title">Live Transaction Ledger — {activeAccount.name}</h2>
                 <p className="card-subtitle">
-                  All entries persist locally in your browser. Export or import CSV anytime.
+                  Entries are scoped to "{activeAccount.name}" and stored locally. Export or import CSV anytime.
                 </p>
               </div>
               <button type="button" className="btn-link-danger" onClick={handleClearAll}>
-                Clear All Data
+                Clear Account Data
               </button>
             </div>
 
@@ -738,6 +903,19 @@ export function App() {
         )}
       </main>
 
+      <AccountManager
+        accounts={accounts}
+        activeAccount={activeAccount}
+        isOpen={isAccountModalOpen}
+        onClose={() => setIsAccountModalOpen(false)}
+        onSwitchAccount={handleSwitchAccount}
+        onCreateAccount={handleCreateAccount}
+        onUpdateAccount={handleUpdateAccount}
+        onDeleteAccount={handleDeleteAccount}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
+      />
+
       {toast && (
         <div className="toast" role="status" aria-live="polite">
           {toast}
@@ -748,3 +926,4 @@ export function App() {
 }
 
 export default App;
+

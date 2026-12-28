@@ -1,4 +1,21 @@
-import type { CategoryId, CategoryMeta, CurrencyCode, SavingsGoal, Transaction } from '../types';
+import type {
+  AccountProfile,
+  CategoryId,
+  CategoryMeta,
+  CurrencyCode,
+  SavingsGoal,
+  Transaction,
+} from '../types';
+
+export const ACCOUNT_COLORS = [
+  '#0E7C5B',
+  '#1E3A5F',
+  '#C77D1A',
+  '#C94A38',
+  '#2D6A73',
+  '#7C5A86',
+  '#B56345',
+];
 
 export const CURRENCIES: Record<CurrencyCode, { symbol: string; locale: string; label: string }> = {
   INR: { symbol: '₹', locale: 'en-IN', label: 'INR (₹)' },
@@ -174,3 +191,27 @@ export function createDefaultGoals(): SavingsGoal[] {
     },
   ];
 }
+
+export function createAccountProfile(params: {
+  id?: string;
+  name: string;
+  color: string;
+  currency: CurrencyCode;
+  pin?: string;
+  withSampleData?: boolean;
+  transactions?: Transaction[];
+  goals?: SavingsGoal[];
+}): AccountProfile {
+  return {
+    id: params.id ?? `acct-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    name: params.name.trim(),
+    color: params.color,
+    currency: params.currency,
+    pin: params.pin?.trim() || undefined,
+    createdAt: new Date().toISOString(),
+    transactions:
+      params.transactions ?? (params.withSampleData ? createSampleTransactions() : []),
+    goals: params.goals ?? (params.withSampleData ? createDefaultGoals() : []),
+  };
+}
+
