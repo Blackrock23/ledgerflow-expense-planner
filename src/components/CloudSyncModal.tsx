@@ -4,6 +4,7 @@ import type { AccountProfile } from '../types';
 import {
   clearLocalSupabaseConfig,
   formatSyncTime,
+  isAdminEmail,
   saveLocalSupabaseConfig,
   type SupabaseConfig,
 } from '../utils/cloudSync';
@@ -51,8 +52,8 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   onPushLocalToCloud,
   onResolveConflict,
 }) => {
-  const [urlInput, setUrlInput] = useState(config.url);
-  const [keyInput, setKeyInput] = useState(config.anonKey);
+  const [urlInput, setUrlInput] = useState('');
+  const [keyInput, setKeyInput] = useState('');
   const [editingConfig, setEditingConfig] = useState(false);
 
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
@@ -64,14 +65,23 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
   if (!isOpen) return null;
 
   const isConfigured = config.source !== 'none';
-  const showConfigForm = !isConfigured || editingConfig;
+  const isEnvManaged = config.source === 'env';
+  const userIsAdmin = isAdminEmail(user?.email);
+  // Connection form is locked completely when configured via admin Vercel env vars.
+  const showConfigForm = !isEnvManaged && (!isConfigured || editingConfig);
 
   const handleSaveConfig = (e: React.FormEvent) => {
     e.preventDefault();
     if (!urlInput.trim() || !keyInput.trim()) return;
-    saveLocalSupabaseConfig(urlInput.trim(), keyInput.trim());
+    const err = saveLocalSupabaseConfig(urlInput.trim(), keyInput.trim());
+    if (err) {
+      setAuthMsg({ kind: 'error', text: err });
+      return;
+    }
+    setUrlInput('');
+    setKeyInput('');
     setEditingConfig(false);
-    setAuthMsg({ kind: 'info', text: 'Supabase project connected. Sign in or create an account below.' });
+    setAuthMsg({ kind: 'info', text: 'Supabase project connected safely. Sign in or create an account below.' });
     onConfigChanged();
   };
 
@@ -80,6 +90,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
     setUrlInput('');
     setKeyInput('');
     setEditingConfig(false);
+    setAuthMsg(null);
     onConfigChanged();
   };
 
@@ -153,6 +164,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
           <span className={`sync-dot sync-dot--${status}`} />
           <div className="sync-status-text">
             <strong>{statusLabel[status]}</strong>
+            {userIsAdmin && <span className="account-active-badge" style={{ marginLeft: 6 }}>Admin</span>}
             <span className="muted">
               {user
                 ? ` · ${user.email} · Last sync: ${formatSyncTime(lastSyncedAt)}`
@@ -173,32 +185,35 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
         {showConfigForm ? (
           <form onSubmit={handleSaveConfig} className="account-form">
             <div className="sync-steps-box">
-              <div className="sync-steps-title">One-time Supabase setup (free tier)</div>
+              <div className="sync-steps-title">Admin setup (recommended via Vercel env vars)</div>
               <ol className="sync-steps-list">
-                <li>Create a free project at supabase.com</li>
-                <li>Paste and run <code>supabase/schema.sql</code> in SQL Editor</li>
-                <li>Paste your Project URL &amp; anon key below (or set <code>VITE_SUPABASE_URL</code> &amp; <code>VITE_SUPABASE_ANON_KEY</code> in Vercel)</li>
+                <li>Create a free project at supabase.com and run <code>supabase/schema.sql</code> in SQL Editor</li>
+                <li>For production, set <code>VITE_SUPABASE_URL</code> and <code>VITE_SUPABASE_ANON_KEY</code> in Vercel so settings stay locked for all users</li>
+                <li>Never paste a <code>service_role</code> or <code>sb_secret_</code> key — those are blocked automatically</li>
               </ol>
             </div>
 
             <label className="field">
-              <span>Supabase Project URL</span>
+              <span>Supabase Project URL (HTTPS)</span>
               <input
                 type="url"
                 placeholder="https://xxxxx.supabase.co"
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
+                autoComplete="off"
                 required
               />
             </label>
 
             <label className="field">
-              <span>Anon / Publishable Key</span>
+              <span>Public Anon / Publishable Key (masked)</span>
               <input
-                type="text"
-                placeholder="eyJhbGciOi... or sb_publishable_..."
+                type="password"
+                placeholder="Paste public anon or sb_publishable_ key"
                 value={keyInput}
                 onChange={(e) => setKeyInput(e.target.value)}
+                autoComplete="off"
+                spellCheck={false}
                 required
               />
             </label>
@@ -208,7 +223,11 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({
                 <button
                   type="button"
                   className="btn btn-ghost"
-                  onClick={() => setEditingConfig(false)}
+                  onClick={() => {
+                    setUrlInput('');
+                    setKeyInput('');
+                    setEditingConfig(false);
+                  }}
                 >
                   Cancel
                 </button>

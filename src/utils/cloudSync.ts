@@ -15,6 +15,64 @@ export interface SupabaseConfig {
   source: 'env' | 'local' | 'none';
 }
 
+function decodeJwtRole(token: string): string | null {
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=');
+    const payload = JSON.parse(atob(padded)) as { role?: unknown };
+    return typeof payload.role === 'string' ? payload.role : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Rejects private/admin Supabase keys (sb_secret_* or service_role JWTs)
+ * and non-HTTPS URLs so privileged credentials are never stored in the browser.
+ */
+export function validateSupabaseConnection(url: string, key: string): string | null {
+  const cleanUrl = url.trim();
+  const cleanKey = key.trim();
+  if (!cleanUrl || !cleanKey) {
+    return 'Both Project URL and public anon/publishable key are required.';
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleanUrl);
+  } catch {
+    return 'Please enter a valid Supabase Project URL (https://...).';
+  }
+
+  const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol !== 'https:' && !isLocalHost) {
+    return 'Supabase Project URL must use HTTPS.';
+  }
+
+  if (cleanKey.startsWith('sb_secret_')) {
+    return 'Blocked: sb_secret_ keys are private admin keys and must never be used in the browser. Use your public anon or sb_publishable_ key instead.';
+  }
+
+  const role = decodeJwtRole(cleanKey);
+  if (role === 'service_role') {
+    return 'Blocked: service_role keys grant full admin access and must never be exposed in the browser. Use your public anon key with RLS enabled instead.';
+  }
+
+  return null;
+}
+
+export function isAdminEmail(email: string | null | undefined): boolean {
+  const adminEmail = (import.meta.env.VITE_LEDGERFLOW_ADMIN_EMAIL as string | undefined)?.trim().toLowerCase() ?? '';
+  if (!adminEmail) return false;
+  return (email ?? '').trim().toLowerCase() === adminEmail;
+}
+
+export function getAdminEmailConfigured(): boolean {
+  return Boolean((import.meta.env.VITE_LEDGERFLOW_ADMIN_EMAIL as string | undefined)?.trim());
+}
+
 interface AccountRow {
   user_id: string;
   id: string;
@@ -34,14 +92,14 @@ let cachedClient: SupabaseClient | null = null;
 export function getSupabaseConfig(): SupabaseConfig {
   const envUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() ?? '';
   const envKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() ?? '';
-  if (envUrl && envKey) {
+  if (envUrl && envKey && validateSupabaseConnection(envUrl, envKey) === null) {
     return { url: envUrl, anonKey: envKey, source: 'env' };
   }
 
   try {
     const localUrl = localStorage.getItem(CONFIG_KEYS.url)?.trim() ?? '';
     const localKey = localStorage.getItem(CONFIG_KEYS.anonKey)?.trim() ?? '';
-    if (localUrl && localKey) {
+    if (localUrl && localKey && validateSupabaseConnection(localUrl, localKey) === null) {
       return { url: localUrl, anonKey: localKey, source: 'local' };
     }
   } catch {
@@ -51,11 +109,14 @@ export function getSupabaseConfig(): SupabaseConfig {
   return { url: '', anonKey: '', source: 'none' };
 }
 
-export function saveLocalSupabaseConfig(url: string, anonKey: string): void {
+export function saveLocalSupabaseConfig(url: string, anonKey: string): string | null {
+  const validationError = validateSupabaseConnection(url, anonKey);
+  if (validationError) return validationError;
   localStorage.setItem(CONFIG_KEYS.url, url.trim());
   localStorage.setItem(CONFIG_KEYS.anonKey, anonKey.trim());
   cachedClient = null;
   cachedKey = '';
+  return null;
 }
 
 export function clearLocalSupabaseConfig(): void {
