@@ -266,7 +266,7 @@ export const AccountManager: React.FC<AccountManagerProps> = ({
               </button>
             </div>
             <p className="modal-privacy-note">
-              Stored locally in this browser. Export a JSON backup anytime to share or move an account to another device.
+              Saved locally and auto-synced across devices when signed into <strong>Cloud Sync</strong>. You can also export a JSON backup anytime.
             </p>
           </>
         )}

@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
 import { AccountManager } from './components/AccountManager';
 import { CategoryDonut, CumulativeSpendChart } from './components/Charts';
+import { CloudSyncModal, type SyncConflict, type SyncStatus } from './components/CloudSyncModal';
 import { SavingsPlanner } from './components/SavingsPlanner';
 import {
   ACCOUNT_COLORS,
@@ -30,6 +32,15 @@ import {
   nowLocalInputValue,
   parseTransactionsCsv,
 } from './utils/analytics';
+import {
+  deleteCloudAccount,
+  fetchCloudAccounts,
+  getSupabaseClient,
+  getSupabaseConfig,
+  isUsingDefaultSampleOnly,
+  mergeAccountLists,
+  upsertCloudAccounts,
+} from './utils/cloudSync';
 
 const STORAGE_KEYS = {
   accounts: 'ledgerflow_accounts_v2',
@@ -94,6 +105,29 @@ export function App() {
     return saved || accounts[0]?.id || 'acct-personal';
   });
   const [isAccountModalOpen, setIsAccountModalOpen] = useState(false);
+  const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+  const [configTick, setConfigTick] = useState(0);
+
+  const supabaseConfig = useMemo(() => {
+    void configTick;
+    return getSupabaseConfig();
+  }, [configTick]);
+
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() =>
+    getSupabaseConfig().source === 'none' ? 'unconfigured' : 'signed_out'
+  );
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [cloudConflict, setCloudConflict] = useState<SyncConflict | null>(null);
+
+  const accountsRef = useRef<AccountProfile[]>(accounts);
+  const suppressAutoPushRef = useRef(false);
+  const initialCloudPullDoneRef = useRef(false);
+
+  useEffect(() => {
+    accountsRef.current = accounts;
+  }, [accounts]);
 
   const activeAccount = useMemo(
     () => accounts.find((a) => a.id === activeAccountId) ?? accounts[0],
@@ -141,6 +175,234 @@ export function App() {
     return () => clearTimeout(t);
   }, [toast]);
 
+  const hydrateFromCloud = useCallback(async (user: User, isManualSync = false) => {
+    const client = getSupabaseClient();
+    if (!client) return;
+    setSyncStatus('syncing');
+    setSyncError(null);
+
+    try {
+      const cloudAccounts = await fetchCloudAccounts(client, user.id);
+      const localAccounts = accountsRef.current;
+
+      if (cloudAccounts.length === 0) {
+        // Brand-new cloud account: upload existing local accounts so prior data is preserved.
+        await upsertCloudAccounts(client, user.id, localAccounts);
+        setLastSyncedAt(new Date().toISOString());
+        setSyncStatus('synced');
+        initialCloudPullDoneRef.current = true;
+        setCloudConflict(null);
+        setToast(`Backed up ${localAccounts.length} account(s) to cloud`);
+        return;
+      }
+
+      if (isUsingDefaultSampleOnly(localAccounts)) {
+        // Fresh device with default demo data: pull cloud accounts cleanly.
+        suppressAutoPushRef.current = true;
+        setAccounts(cloudAccounts);
+        setActiveAccountId(cloudAccounts[0].id);
+        setLastSyncedAt(new Date().toISOString());
+        setSyncStatus('synced');
+        initialCloudPullDoneRef.current = true;
+        setCloudConflict(null);
+        setToast(`Loaded ${cloudAccounts.length} account(s) from cloud`);
+        return;
+      }
+
+      if (isManualSync) {
+        const merged = mergeAccountLists(localAccounts, cloudAccounts);
+        suppressAutoPushRef.current = true;
+        setAccounts(merged);
+        if (!merged.some((a) => a.id === activeAccountId)) {
+          setActiveAccountId(merged[0].id);
+        }
+        await upsertCloudAccounts(client, user.id, merged);
+        setLastSyncedAt(new Date().toISOString());
+        setSyncStatus('synced');
+        initialCloudPullDoneRef.current = true;
+        setCloudConflict(null);
+        setToast('Synced & merged with cloud');
+        return;
+      }
+
+      const localFingerprint = JSON.stringify(
+        localAccounts.map((a) => ({ id: a.id, n: a.transactions.length, g: a.goals.length, c: a.currency, name: a.name }))
+      );
+      const cloudFingerprint = JSON.stringify(
+        cloudAccounts.map((a) => ({ id: a.id, n: a.transactions.length, g: a.goals.length, c: a.currency, name: a.name }))
+      );
+
+      if (localFingerprint === cloudFingerprint) {
+        setLastSyncedAt(new Date().toISOString());
+        setSyncStatus('synced');
+        initialCloudPullDoneRef.current = true;
+        setCloudConflict(null);
+      } else {
+        // Pause auto-push until user chooses merge / cloud / local
+        setCloudConflict({ cloudAccounts });
+        setSyncStatus('signed_out');
+        initialCloudPullDoneRef.current = false;
+        setIsSyncModalOpen(true);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to sync with Supabase';
+      setSyncError(msg);
+      setSyncStatus('error');
+    }
+  }, [activeAccountId]);
+
+  // Listen to Supabase Auth session changes
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!client) {
+      initialCloudPullDoneRef.current = false;
+      return;
+    }
+
+    let mounted = true;
+    client.auth.getSession().then(({ data }) => {
+      if (!mounted) return;
+      const user = data.session?.user ?? null;
+      setCloudUser(user);
+      if (user) {
+        void hydrateFromCloud(user, false);
+      } else {
+        setSyncStatus('signed_out');
+        initialCloudPullDoneRef.current = false;
+      }
+    });
+
+    const { data: sub } = client.auth.onAuthStateChange((event, session) => {
+      if (!mounted) return;
+      const user = session?.user ?? null;
+      setCloudUser(user);
+      if (event === 'SIGNED_OUT' || !user) {
+        setSyncStatus('signed_out');
+        setCloudConflict(null);
+        initialCloudPullDoneRef.current = false;
+      } else if (event === 'SIGNED_IN') {
+        void hydrateFromCloud(user, false);
+      }
+    });
+
+    return () => {
+      mounted = false;
+      sub.subscription.unsubscribe();
+    };
+  }, [configTick, hydrateFromCloud]);
+
+  // Auto-save account edits to Supabase (debounced)
+  useEffect(() => {
+    if (!cloudUser || !initialCloudPullDoneRef.current || cloudConflict) return;
+    if (suppressAutoPushRef.current) {
+      suppressAutoPushRef.current = false;
+      return;
+    }
+
+    const client = getSupabaseClient();
+    if (!client) return;
+
+    const timer = setTimeout(async () => {
+      setSyncStatus('syncing');
+      setSyncError(null);
+      try {
+        await upsertCloudAccounts(client, cloudUser.id, accounts);
+        setLastSyncedAt(new Date().toISOString());
+        setSyncStatus('synced');
+      } catch (err) {
+        setSyncError(err instanceof Error ? err.message : 'Auto-sync failed');
+        setSyncStatus('error');
+      }
+    }, 800);
+
+    return () => clearTimeout(timer);
+  }, [accounts, cloudUser, cloudConflict]);
+
+  const handleSignIn = async (email: string, password: string): Promise<string | null> => {
+    const client = getSupabaseClient();
+    if (!client) return 'Supabase is not configured yet.';
+    setSyncError(null);
+    const { error } = await client.auth.signInWithPassword({ email, password });
+    return error ? error.message : null;
+  };
+
+  const handleSignUp = async (
+    email: string,
+    password: string
+  ): Promise<{ error: string | null; needsConfirm: boolean }> => {
+    const client = getSupabaseClient();
+    if (!client) return { error: 'Supabase is not configured yet.', needsConfirm: false };
+    setSyncError(null);
+    const { data, error } = await client.auth.signUp({ email, password });
+    if (error) return { error: error.message, needsConfirm: false };
+    return { error: null, needsConfirm: !data.session };
+  };
+
+  const handleSignOut = async () => {
+    const client = getSupabaseClient();
+    if (client) await client.auth.signOut();
+    setCloudUser(null);
+    setCloudConflict(null);
+    initialCloudPullDoneRef.current = false;
+    setSyncStatus(supabaseConfig.source === 'none' ? 'unconfigured' : 'signed_out');
+    setToast('Signed out of cloud sync');
+  };
+
+  const handleSyncNow = async () => {
+    if (!cloudUser) return;
+    await hydrateFromCloud(cloudUser, true);
+  };
+
+  const handlePushLocalToCloud = async () => {
+    const client = getSupabaseClient();
+    if (!client || !cloudUser) return;
+    setSyncStatus('syncing');
+    setSyncError(null);
+    try {
+      await upsertCloudAccounts(client, cloudUser.id, accountsRef.current);
+      setLastSyncedAt(new Date().toISOString());
+      setSyncStatus('synced');
+      setCloudConflict(null);
+      initialCloudPullDoneRef.current = true;
+      setToast('Uploaded all local accounts to cloud');
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Upload failed');
+      setSyncStatus('error');
+    }
+  };
+
+  const handleResolveConflict = async (choice: 'merge' | 'cloud' | 'local') => {
+    const client = getSupabaseClient();
+    if (!client || !cloudUser || !cloudConflict) return;
+    setSyncStatus('syncing');
+    setSyncError(null);
+    try {
+      if (choice === 'merge') {
+        const merged = mergeAccountLists(accountsRef.current, cloudConflict.cloudAccounts);
+        suppressAutoPushRef.current = true;
+        setAccounts(merged);
+        if (!merged.some((a) => a.id === activeAccountId)) setActiveAccountId(merged[0].id);
+        await upsertCloudAccounts(client, cloudUser.id, merged);
+        setToast('Merged local & cloud data');
+      } else if (choice === 'cloud') {
+        suppressAutoPushRef.current = true;
+        setAccounts(cloudConflict.cloudAccounts);
+        setActiveAccountId(cloudConflict.cloudAccounts[0].id);
+        setToast('Loaded cloud data');
+      } else {
+        await upsertCloudAccounts(client, cloudUser.id, accountsRef.current);
+        setToast('Uploaded local data to cloud');
+      }
+      setCloudConflict(null);
+      initialCloudPullDoneRef.current = true;
+      setLastSyncedAt(new Date().toISOString());
+      setSyncStatus('synced');
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Could not resolve sync conflict');
+      setSyncStatus('error');
+    }
+  };
+
   const analytics = useMemo(
     () => computeAnalytics(transactions, windowMode),
     [transactions, windowMode]
@@ -186,6 +448,15 @@ export function App() {
     setAccounts(remaining);
     if (activeAccountId === id) {
       setActiveAccountId(remaining[0].id);
+    }
+    if (cloudUser) {
+      const client = getSupabaseClient();
+      if (client) {
+        void deleteCloudAccount(client, cloudUser.id, id).catch(() => {
+          setSyncError('Deleted locally, but cloud delete failed.');
+          setSyncStatus('error');
+        });
+      }
     }
     setToast(`Deleted account "${target?.name ?? ''}"`);
   };
@@ -394,6 +665,24 @@ export function App() {
               </span>
               <span className="account-switcher-name">{activeAccount.name}</span>
               <span className="account-switcher-caret" aria-hidden="true">▾</span>
+            </button>
+
+            <button
+              type="button"
+              className="sync-pill-btn"
+              onClick={() => setIsSyncModalOpen(true)}
+              aria-label="Open Supabase Cloud Sync settings"
+            >
+              <span className={`sync-dot sync-dot--${syncStatus}`} />
+              <span>
+                {syncStatus === 'synced'
+                  ? 'Synced'
+                  : syncStatus === 'syncing'
+                  ? 'Syncing…'
+                  : syncStatus === 'error'
+                  ? 'Sync Error'
+                  : 'Cloud Sync'}
+              </span>
             </button>
 
             <div className="segmented" role="group" aria-label="Analysis window">
@@ -914,6 +1203,36 @@ export function App() {
         onDeleteAccount={handleDeleteAccount}
         onExportBackup={handleExportBackup}
         onImportBackup={handleImportBackup}
+      />
+
+      <CloudSyncModal
+        isOpen={isSyncModalOpen}
+        onClose={() => setIsSyncModalOpen(false)}
+        config={supabaseConfig}
+        user={cloudUser}
+        status={syncStatus}
+        lastSyncedAt={lastSyncedAt}
+        errorMessage={syncError}
+        localAccountCount={accounts.length}
+        cloudConflict={cloudConflict}
+        onConfigChanged={() => {
+          const next = getSupabaseConfig();
+          setConfigTick((t) => t + 1);
+          setSyncError(null);
+          setCloudConflict(null);
+          if (next.source === 'none') {
+            setCloudUser(null);
+            setSyncStatus('unconfigured');
+          } else {
+            setSyncStatus('signed_out');
+          }
+        }}
+        onSignIn={handleSignIn}
+        onSignUp={handleSignUp}
+        onSignOut={handleSignOut}
+        onSyncNow={handleSyncNow}
+        onPushLocalToCloud={handlePushLocalToCloud}
+        onResolveConflict={handleResolveConflict}
       />
 
       {toast && (
